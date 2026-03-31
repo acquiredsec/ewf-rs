@@ -1,0 +1,20 @@
+[package]
+name = "ewf"
+version = "0.1.0"
+edition = "2024"
+authors = ["Bradley Roughan <brad@acquiredsecurity.com>"]
+license = "MIT"
+repository = "https://github.com/acquiredsec/ewf-rs"
+description = "Pure Rust E01/EWF (Expert Witness Format) reader and writer for forensic disk images"
+keywords = ["forensics", "ewf", "e01", "disk-imaging", "encase"]
+categories = ["encoding", "filesystem", "parser-implementations"]
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+crc32fast = "1"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
