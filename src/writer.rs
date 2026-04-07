@@ -104,6 +104,18 @@ impl EwfWriter {
         media_size: u64,
         sector_size: u32,
     ) -> anyhow::Result<Self> {
+        // Guard: total chunk count must fit in u32 (~128TB at 32KB chunks)
+        let total_chunks_needed =
+            (media_size + CHUNK_SIZE as u64 - 1) / CHUNK_SIZE as u64;
+        if total_chunks_needed > u32::MAX as u64 {
+            anyhow::bail!(
+                "EWF format limit: image requires {} chunks but the format supports at most {} (u32::MAX). \
+                 Use raw/dd format for images this large.",
+                total_chunks_needed,
+                u32::MAX
+            );
+        }
+
         std::fs::create_dir_all(&config.output_dir)?;
 
         Ok(Self {
@@ -223,6 +235,13 @@ impl EwfWriter {
             self.finalize_current_segment()?;
         }
 
+        // Guard: segment number must fit in u16 (max 65,535 segments)
+        if self.segment_number >= 65534 {
+            anyhow::bail!(
+                "EWF format limit: maximum 65,535 segments reached. \
+                 Use raw/dd format for images this large."
+            );
+        }
         self.segment_number += 1;
         let path = self.segment_path(self.segment_number);
         self.segment_paths.push(path.clone());
@@ -365,9 +384,16 @@ impl EwfWriter {
         table_body.extend_from_slice(&header_crc.to_le_bytes());
 
         // Offset entries: relative to sectors_data_start, MSB = compressed flag
+        // Note: rel_offset must fit in 31 bits (MSB is the compressed flag).
+        // Overflow is prevented by segment-split logic in flush_batch().
         let entries_start = table_body.len();
         for (i, &offset) in self.chunk_offsets.iter().enumerate() {
-            let rel_offset = (offset - self.sectors_data_start) as u32;
+            let rel_offset_u64 = offset - self.sectors_data_start;
+            debug_assert!(
+                rel_offset_u64 <= 0x7FFF_FFFF,
+                "rel_offset {rel_offset_u64:#x} exceeds 31-bit limit — segment split should have prevented this",
+            );
+            let rel_offset = rel_offset_u64 as u32;
             let compressed_flag = if self.chunk_compressed[i] {
                 0x80000000u32
             } else {
@@ -454,9 +480,17 @@ impl EwfWriter {
             // Check if we need to start a new segment
             // Account for table overhead (~300KB) so we don't overshoot
             let table_overhead = (self.chunk_offsets.len() * 4 + 300) as u64;
-            if self.config.segment_size > 0
-                && self.file_pos + data.len() as u64 + table_overhead > self.config.segment_size
-            {
+
+            // Guard: rel_offset must fit in 31 bits (MSB = compressed flag).
+            // If writing this chunk would push the relative offset past 0x7FFF_FFFF,
+            // force a new segment to prevent silent u32 overflow / corruption.
+            let rel_offset_after_write = self.file_pos + data.len() as u64 - self.sectors_data_start;
+            let offset_would_overflow = rel_offset_after_write > 0x7FFF_FFFF;
+
+            let segment_size_exceeded = self.config.segment_size > 0
+                && self.file_pos + data.len() as u64 + table_overhead > self.config.segment_size;
+
+            if segment_size_exceeded || offset_would_overflow {
                 // Finalize current segment (pending_chunks is already empty since we took them above)
                 self.finalize_current_segment()?;
                 self.start_new_segment()?;
